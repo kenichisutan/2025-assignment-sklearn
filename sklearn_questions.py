@@ -59,6 +59,7 @@ from sklearn.model_selection import BaseCrossValidator
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
 from sklearn.metrics.pairwise import pairwise_distances
+from sklearn.utils.multiclass import check_classification_targets
 
 
 class KNearestNeighbors(ClassifierMixin, BaseEstimator):
@@ -82,6 +83,18 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        # Validate input data and ensure it's compatible with sklearn standards
+        X, y = validate_data(self, X, y)
+
+        # Ensure the target y is suitable for classification
+        check_classification_targets(y)
+
+        self.X_ = X
+        self.y_ = y
+
+        # We also need to store the classes seen during fit
+        self.classes_ = np.unique(y)
+
         return self
 
     def predict(self, X):
@@ -97,7 +110,32 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
+        check_is_fitted(self)
+        X = validate_data(self, X, reset=False)
+
+        # Compute pairwise distances between test X and train X_
+        dist = pairwise_distances(X, self.X_)
+
+        # Find the indices of the k nearest neighbors
+        # argsort sorts indices by value (distance); we take
+        # the first k columns
+        neigh_ind = np.argsort(
+            dist,
+            axis=1
+        )[:, :self.n_neighbors]
+
+        # Retrieve the labels of these neighbors
+        neigh_labels = self.y_[neigh_ind]
+
+        # Determine the most frequent class label for each sample
+        if self.n_neighbors == 1:
+            y_pred = neigh_labels.flatten()
+        else:
+            y_pred = np.empty(X.shape[0], dtype=self.y_.dtype)
+            for i, row in enumerate(neigh_labels):
+                vals, counts = np.unique(row, return_counts=True)
+                y_pred[i] = vals[np.argmax(counts)]
+
         return y_pred
 
     def score(self, X, y):
@@ -115,7 +153,7 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        return np.mean(self.predict(X) == y)
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -155,7 +193,25 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        if self.time_col == 'index':
+            date_series = X.index
+        else:
+            if self.time_col not in X.columns:
+                return 0
+            date_series = X[self.time_col]
+
+        try:
+            dates = pd.to_datetime(date_series)
+            if isinstance(dates, pd.Index):
+                periods = dates.to_period('M')
+            else:
+                periods = dates.dt.to_period('M')
+
+            n_splits = len(periods.unique()) - 1
+
+            return max(0, n_splits)
+        except Exception:
+            return 0
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -177,12 +233,39 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
+        X = pd.DataFrame(X)
 
-        n_samples = X.shape[0]
-        n_splits = self.get_n_splits(X, y, groups)
-        for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
-            yield (
-                idx_train, idx_test
-            )
+        if self.time_col == 'index':
+            date_series = X.index
+        else:
+            if self.time_col not in X.columns:
+                raise ValueError(f"Column {self.time_col} not found.")
+            date_series = X[self.time_col]
+
+        # Fix: Explicitly reject numeric columns to pass the ValueError test
+        # otherwise pd.to_datetime converts integers to epoch timestamps
+        # silently
+        if pd.api.types.is_numeric_dtype(date_series):
+            raise ValueError("The defined time_col is not a valid datetime.")
+
+        try:
+            dates = pd.to_datetime(date_series)
+        except Exception:
+            raise ValueError("The defined time_col is not a valid datetime.")
+
+        if isinstance(dates, pd.Index):
+            periods = dates.to_period('M')
+        else:
+            periods = dates.dt.to_period('M')
+
+        # Fix: Use np.sort() because PeriodArray doesn't have sort_values()
+        unique_months = np.sort(periods.unique())
+
+        for i in range(len(unique_months) - 1):
+            train_month = unique_months[i]
+            test_month = unique_months[i + 1]
+
+            idx_train = np.flatnonzero(periods == train_month)
+            idx_test = np.flatnonzero(periods == test_month)
+
+            yield idx_train, idx_test
